@@ -1,4 +1,4 @@
-name: Manual Release
+name: 手动发布正式版本
 
 on:
   workflow_dispatch:
@@ -93,13 +93,163 @@ jobs:
           git tag -a "$TAG_NAME" -m "Release $TAG_NAME"
           git push --atomic origin HEAD:refs/heads/main "refs/tags/$TAG_NAME"
 
-  publish:
-    name: 构建并发布正式版本
+  draft:
+    name: 准备手动发布的草稿
     needs: version
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
+    env:
+      TAG_NAME: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ needs.version.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: taiki-e/install-action@git-cliff
+
+      - name: 生成发布说明
+        shell: bash
+        run: |
+          cat > release-notes.md <<'NOTES'
+          Windows x64 可下载 `-setup.exe` 安装，或解压便携 ZIP 后将 `寸止.exe` 和 `等一下.exe` 放在同一目录。
+          MCP 客户端的启动命令指向 `寸止.exe`，打开设置请运行 `等一下.exe`。
+          NOTES
+          # 仅用本仓库的版本标签界定变更范围，排除历史预发布标签。
+          previous=$(git tag --merged HEAD --sort=-version:refname --list 'v[0-9]*' | awk -v tag="$TAG_NAME" '$0 != tag' | sed -n '1p')
+          range="$TAG_NAME"
+          if [[ -n "$previous" ]]; then
+            range="$previous..$TAG_NAME"
+          fi
+          sed "s|https://github.com/imhuso/cunzhi|$GITHUB_SERVER_URL/$GITHUB_REPOSITORY|g" cliff.toml > release-cliff.toml
+          git-cliff --offline --config release-cliff.toml "$range" >> release-notes.md
+          if [[ -n "$previous" ]]; then
+            printf '\n[完整变更](%s/%s/compare/%s...%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$previous" "$TAG_NAME" >> release-notes.md
+          fi
+
+      - name: 创建发布草稿
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$TAG_NAME" --verify-tag --draft --title "寸止 $TAG_NAME" --notes-file release-notes.md
+
+  packages:
+    name: 打包 ${{ matrix.platform }}
+    needs: [version, draft]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-latest, target: x86_64-pc-windows-msvc, platform: windows-x86_64 }
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, platform: linux-x86_64 }
+          - { runner: macos-latest, target: aarch64-apple-darwin, platform: macos-aarch64 }
+          - { runner: macos-latest, target: x86_64-apple-darwin, platform: macos-x86_64 }
+    env:
+      TAG_NAME: ${{ needs.version.outputs.tag }}
+      BUILD_TARGET: ${{ matrix.target }}
+      PACKAGE_PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ needs.version.outputs.tag }}
+          persist-credentials: false
+      - uses: ./.github/actions/build-cli
+        with:
+          target: ${{ matrix.target }}
+
+      - name: 打包 Windows 安装程序和便携包
+        if: runner.os == 'Windows'
+        shell: python
+        run: |
+          import os
+          import shutil
+          from pathlib import Path
+          from zipfile import ZIP_DEFLATED, ZipFile
+
+          directory = Path("target") / os.environ["BUILD_TARGET"] / "release"
+          assets = Path("release-assets")
+          assets.mkdir()
+          suffix = f"{os.environ['TAG_NAME']}-{os.environ['PACKAGE_PLATFORM']}"
+          shutil.copyfile("寸止.exe", assets / f"cunzhi-{suffix}-setup.exe")
+          portable = assets / f"cunzhi-cli-{suffix}.zip"
+          with ZipFile(portable, "w", ZIP_DEFLATED) as archive:
+              for name in ("寸止.exe", "等一下.exe"):
+                  archive.write(directory / name, name)
+          with ZipFile(portable) as archive:
+              if archive.testzip() is not None:
+                  raise SystemExit("便携包存在损坏的文件")
+
+      - name: 打包 macOS 和 Linux 双程序
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir release-assets
+          tar -czf "release-assets/cunzhi-cli-$TAG_NAME-$PACKAGE_PLATFORM.tar.gz" -C "target/$BUILD_TARGET/release" 寸止 等一下
+
+      # 正式发布附件直接传到手动创建的草稿，避免产生额外的 Actions 下载项。
+      - name: 上传当前平台的发布附件
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$(gh release view "$TAG_NAME" --json isDraft --jq .isDraft)" != true ]]; then
+            echo "无法确认 $TAG_NAME 是发布草稿，停止上传" >&2
+            exit 1
+          fi
+          gh release upload "$TAG_NAME" release-assets/* --clobber
+
+  publish:
+    name: 核对附件并发布正式版本
+    needs: [version, packages]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG_NAME: ${{ needs.version.outputs.tag }}
+    steps:
+      - name: 所有平台上传成功后发布
+        run: |
+          gh release view "$TAG_NAME" --json isDraft,assets > release.json
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          release = json.loads(Path("release.json").read_text())
+          tag = os.environ["TAG_NAME"]
+          expected = {
+              f"cunzhi-{tag}-windows-x86_64-setup.exe",
+              f"cunzhi-cli-{tag}-windows-x86_64.zip",
+              f"cunzhi-cli-{tag}-linux-x86_64.tar.gz",
+              f"cunzhi-cli-{tag}-macos-aarch64.tar.gz",
+              f"cunzhi-cli-{tag}-macos-x86_64.tar.gz",
+          }
+          if not release["isDraft"]:
+              raise SystemExit(f"{tag} 已经不是草稿，停止发布")
+          uploaded = {
+              asset["name"] for asset in release["assets"]
+              if asset["size"] > 0 and asset["state"] == "uploaded"
+          }
+          if expected != uploaded or len(release["assets"]) != len(expected):
+              raise SystemExit(f"草稿附件不完整或含有额外文件，请检查 {tag} 的附件列表")
+          PY
+          gh release edit "$TAG_NAME" --draft=false --latest
+
+  homebrew:
+    name: 触发原仓库的 Homebrew 更新
+    needs: [version, publish]
+    if: github.repository == 'imhuso/cunzhi'
+    runs-on: ubuntu-24.04
+    permissions:
       actions: write
-    # GITHUB_TOKEN 产生的 push 不会递归触发工作流，直接传递新标签。
-    uses: ./.github/workflows/release.yml
-    with:
-      release_tag: ${{ needs.version.outputs.tag }}
+    steps:
+      - name: 通知 Homebrew 工作流
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.version.outputs.tag }}
+        run: gh workflow run update-homebrew.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag_name="$TAG_NAME"

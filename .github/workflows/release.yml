@@ -1,277 +1,35 @@
-name: 构建并发布 Windows EXE 和 CLI
+name: 构建 Windows 安装程序
 
 on:
   push:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
-  # 手动发版工作流用内置令牌推送标签后，显式调用同一条发布链路。
-  workflow_call:
-    inputs:
-      release_tag:
-        type: string
-        required: true
 
+# 推送和手动构建只生成下载文件，发布权限仅授予独立的手动发版流程。
 permissions:
   contents: read
 
 jobs:
-  prepare:
-    name: 确认版本和构建平台
+  build:
+    name: 构建寸止.exe
     if: github.event.deleted != true
-    runs-on: ubuntu-24.04
-    outputs:
-      sha: ${{ steps.plan.outputs.sha }}
-      tag: ${{ steps.plan.outputs.tag }}
-      preview: ${{ steps.plan.outputs.preview }}
-      matrix: ${{ steps.plan.outputs.matrix }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
         with:
-          # 被调用时使用刚创建的标签，普通推送使用触发本次运行的提交。
-          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
           persist-credentials: false
 
-      - name: 校验版本并确定发布标签
-        id: plan
-        env:
-          RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import re
-          import subprocess
-          import tomllib
-          from pathlib import Path
-
-          package = tomllib.loads(Path("Cargo.toml").read_text())["package"]
-          version = package["version"]
-          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?", version):
-              raise SystemExit("Cargo.toml 中的版本格式无效")
-          for filename in ("version.json", "package.json", "tauri.conf.json"):
-              if json.loads(Path(filename).read_text())["version"] != version:
-                  raise SystemExit(f"{filename} 与 Cargo.toml 的版本不一致")
-          locked = tomllib.loads(Path("Cargo.lock").read_text())["package"]
-          if not any(p["name"] == package["name"] and p["version"] == version and "source" not in p for p in locked):
-              raise SystemExit("Cargo.lock 缺少当前版本的项目记录")
-
-          sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-          tag = os.environ["RELEASE_TAG"]
-          preview = not tag
-          builds = [
-              {"runner": "windows-latest", "target": "x86_64-pc-windows-msvc", "name": "windows-x86_64"},
-          ]
-          if preview:
-              # 同一提交重跑时复用标签，普通推送不占用正式版的 Latest 标记。
-              tag = f"main-v{version}-{sha[:12]}"
-          else:
-              if tag != f"v{version}":
-                  raise SystemExit(f"发布标签 {tag} 应与项目版本 v{version} 一致")
-              builds.extend([
-                  {"runner": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu", "name": "linux-x86_64"},
-                  {"runner": "macos-latest", "target": "aarch64-apple-darwin", "name": "macos-aarch64"},
-                  {"runner": "macos-latest", "target": "x86_64-apple-darwin", "name": "macos-x86_64"},
-              ])
-
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              print(f"sha={sha}", file=output)
-              print(f"tag={tag}", file=output)
-              print(f"preview={json.dumps(preview)}", file=output)
-              print(f"matrix={json.dumps({'include': builds})}", file=output)
-          PY
-
-  build-cli:
-    name: 构建 ${{ matrix.name }}
-    needs: prepare
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
-    env:
-      BUILD_TARGET: ${{ matrix.target }}
-      TAG_NAME: ${{ needs.prepare.outputs.tag }}
-      PACKAGE_PLATFORM: ${{ matrix.name }}
-    steps:
-      - uses: actions/checkout@v6
+      - uses: ./.github/actions/build-cli
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
-          persist-credentials: false
+          target: x86_64-pc-windows-msvc
 
-      - name: 安装 Linux 系统依赖
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-            librsvg2-dev patchelf pkg-config libasound2-dev libssl-dev
-
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 22
-      - uses: pnpm/action-setup@v6
-        with:
-          cache: true
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
-      - name: 按锁文件安装前端依赖
-        run: pnpm install --frozen-lockfile
-
-      # Tauri 读取 beforeBuildCommand 构建前端，打包 default-run 和第二个 Cargo 二进制。
-      - name: 构建 Windows x64 程序和 NSIS 安装包
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: pnpm dlx '@tauri-apps/cli@2.5.0' build --target $env:BUILD_TARGET --bundles nsis -- --locked
-
-      - name: 校验 Windows 双程序并生成便携包
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $releaseDir = "target/$env:BUILD_TARGET/release"
-          $executables = @("$releaseDir/寸止.exe", "$releaseDir/等一下.exe")
-          foreach ($file in $executables) {
-            if ((Get-Item -LiteralPath $file -ErrorAction Stop).Length -eq 0) {
-              throw "构建产物为空 $file"
-            }
-          }
-          $installers = @(Get-ChildItem -LiteralPath "$releaseDir/bundle/nsis" -Filter '*-setup.exe' -File)
-          if ($installers.Count -ne 1 -or $installers[0].Length -eq 0) {
-            throw "应当生成一个非空的 NSIS 安装程序"
-          }
-
-          # 同目录保留原始中文文件名，MCP 服务端据此定位弹窗程序。
-          New-Item -ItemType Directory -Path release-assets | Out-Null
-          $suffix = "$env:TAG_NAME-$env:PACKAGE_PLATFORM"
-          Copy-Item -LiteralPath $installers[0].FullName -Destination "release-assets/cunzhi-$suffix-setup.exe"
-          Compress-Archive -LiteralPath $executables -DestinationPath "release-assets/cunzhi-cli-$suffix.zip"
-
-      - name: 构建并打包 macOS 和 Linux 双程序
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          pnpm dlx '@tauri-apps/cli@2.5.0' build --target "$BUILD_TARGET" --no-bundle -- --locked
-          mkdir release-assets
-          tar -czf "release-assets/cunzhi-cli-$TAG_NAME-$PACKAGE_PLATFORM.tar.gz" -C "target/$BUILD_TARGET/release" 寸止 等一下
-
-      - name: 上传本次构建产物
+      # 单文件原样上传，保留期沿用仓库的 Actions 设置。
+      - name: 上传寸止.exe
         uses: actions/upload-artifact@v7
         with:
-          name: cunzhi-cli-${{ matrix.name }}
-          path: release-assets/
+          name: 寸止.exe
+          path: 寸止.exe
+          archive: false
           if-no-files-found: error
-          compression-level: 0
           overwrite: true
-
-  release:
-    name: 发布到 GitHub Releases
-    needs: [prepare, build-cli]
-    # 其他分支手动构建时只保留 Actions 产物。
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || inputs.release_tag
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    concurrency:
-      group: release-${{ needs.prepare.outputs.tag }}
-      cancel-in-progress: false
-    env:
-      TAG_NAME: ${{ needs.prepare.outputs.tag }}
-      PREVIEW: ${{ needs.prepare.outputs.preview }}
-    steps:
-      - uses: actions/checkout@v6
-        if: needs.prepare.outputs.preview == 'false'
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: cunzhi-cli-*
-          merge-multiple: true
-          path: release-assets
-
-      - name: 核对所有待发布文件
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-          from zipfile import ZipFile
-
-          assets = Path("release-assets")
-          tag = os.environ["TAG_NAME"]
-          installer = assets / f"cunzhi-{tag}-windows-x86_64-setup.exe"
-          with installer.open("rb") as file:
-              if file.read(2) != b"MZ":
-                  raise SystemExit(f"安装程序缺少 Windows 可执行文件头 {installer}")
-
-          # 在下载后的成品上检查中文文件名、目录和 CRC，确保解压后可同目录启动。
-          with ZipFile(assets / f"cunzhi-cli-{tag}-windows-x86_64.zip") as archive:
-              if sorted(archive.namelist()) != sorted(["寸止.exe", "等一下.exe"]):
-                  raise SystemExit("便携包根目录应仅包含寸止.exe 和等一下.exe")
-              if any(entry.file_size == 0 for entry in archive.infolist()) or archive.testzip() is not None:
-                  raise SystemExit("便携包中存在空文件或损坏的文件")
-
-          if os.environ["PREVIEW"] == "false":
-              for platform in ("linux-x86_64", "macos-aarch64", "macos-x86_64"):
-                  package = assets / f"cunzhi-cli-{tag}-{platform}.tar.gz"
-                  if package.stat().st_size == 0:
-                      raise SystemExit(f"发布包为空 {package}")
-          PY
-
-      - name: 安装更新日志工具
-        if: needs.prepare.outputs.preview == 'false'
-        uses: taiki-e/install-action@git-cliff
-
-      - name: 生成发布说明
-        shell: bash
-        run: |
-          cat > release-notes.md <<'NOTES'
-          Windows x64 可下载 `-setup.exe` 安装，或解压便携 ZIP 后将 `寸止.exe` 和 `等一下.exe` 放在同一目录。
-          MCP 客户端的启动命令指向 `寸止.exe`，打开设置请运行 `等一下.exe`。
-          NOTES
-          if [[ "$PREVIEW" == false ]]; then
-            # 仅比较本仓库的版本标签，跳过普通推送产生的 Windows 预发布标签。
-            previous=$(git tag --merged HEAD --sort=-version:refname --list 'v[0-9]*' | awk -v tag="$TAG_NAME" '$0 != tag' | sed -n '1p')
-            range="$TAG_NAME"
-            if [[ -n "$previous" ]]; then
-              range="$previous..$TAG_NAME"
-            fi
-            sed "s|https://github.com/imhuso/cunzhi|$GITHUB_SERVER_URL/$GITHUB_REPOSITORY|g" cliff.toml > release-cliff.toml
-            git-cliff --offline --config release-cliff.toml "$range" >> release-notes.md
-            if [[ -n "$previous" ]]; then
-              printf '\n[完整变更](%s/%s/compare/%s...%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$previous" "$TAG_NAME" >> release-notes.md
-            fi
-          fi
-
-      - name: 发布安装程序和压缩包
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ needs.prepare.outputs.tag }}
-          target_commitish: ${{ needs.prepare.outputs.sha }}
-          name: ${{ needs.prepare.outputs.preview == 'true' && format('寸止 Windows x64 · {0}', needs.prepare.outputs.tag) || format('寸止 {0}', needs.prepare.outputs.tag) }}
-          draft: false
-          prerelease: ${{ needs.prepare.outputs.preview == 'true' || contains(needs.prepare.outputs.tag, '-') }}
-          make_latest: ${{ contains(needs.prepare.outputs.tag, '-') && 'false' || 'true' }}
-          body_path: release-notes.md
-          files: release-assets/*
-          fail_on_unmatched_files: true
-          overwrite_files: true
-
-  homebrew:
-    name: 触发原仓库的 Homebrew 更新
-    needs: [prepare, release]
-    if: github.repository == 'imhuso/cunzhi' && !contains(needs.prepare.outputs.tag, '-')
-    runs-on: ubuntu-24.04
-    permissions:
-      actions: write
-    steps:
-      - name: 通知 Homebrew 工作流
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ needs.prepare.outputs.tag }}
-        run: gh workflow run update-homebrew.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag_name="$TAG_NAME"
