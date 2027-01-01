@@ -1,4 +1,6 @@
-name: 构建 Windows 安装程序
+name: 寸止 Windows 便携版
+# 固定 Actions 列表中的标题，避免推送时自动采用提交说明。
+run-name: 寸止 Windows 便携版
 
 on:
   push:
@@ -12,7 +14,7 @@ permissions:
 
 jobs:
   build:
-    name: 构建寸止.exe
+    name: 打包 Windows 便携版
     if: github.event.deleted != true
     runs-on: windows-latest
     steps:
@@ -24,12 +26,12 @@ jobs:
         with:
           target: x86_64-pc-windows-msvc
 
-      # 安装程序直接上传，构建产物仅保留一天。
-      - name: 上传寸止.exe
+      # 直接上传已校验的压缩包，避免下载后需要解压两次。
+      - name: 上传寸止.zip
         uses: actions/upload-artifact@v7
         with:
-          name: 寸止.exe
-          path: 寸止.exe
+          name: 寸止.zip
+          path: 寸止.zip
           archive: false
           retention-days: 1
           if-no-files-found: error

@@ -16,7 +16,7 @@ pub async fn create_tauri_popup_async(request: PopupRequest) -> Result<String> {
 
 /// 创建 Tauri 弹窗
 ///
-/// 优先调用与 MCP 服务器同目录的 UI 命令，找不到时使用全局版本
+/// 便携版复用当前程序，双程序版本优先调用同目录的 UI 命令。
 pub fn create_tauri_popup(request: &PopupRequest) -> Result<String> {
     // 查找程序和序列化均成功后才创建文件，避免启动失败时遗留请求。
     let command_path = find_ui_command()?;
@@ -61,10 +61,13 @@ pub fn create_tauri_popup(request: &PopupRequest) -> Result<String> {
     }
 }
 
-/// 查找等一下 UI 命令的路径
-///
-/// 优先使用当前可执行文件的同目录版本，其次查找全局命令。
+/// 选择处理 --mcp-request 的程序。
 fn find_ui_command() -> Result<PathBuf> {
+    // 便携版只分发一个文件，弹窗始终使用当前版本，即使 PATH 中还有旧版等一下。
+    if cfg!(all(windows, feature = "portable")) {
+        return std::env::current_exe().context("无法定位寸止便携版程序");
+    }
+
     // 1. 优先尝试与当前 MCP 服务器同目录的等一下命令
     if let Ok(current_exe) = std::env::current_exe() {
         if let Some(exe_dir) = current_exe.parent() {

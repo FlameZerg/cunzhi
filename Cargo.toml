@@ -75,6 +75,8 @@ tauri-build = { version = "2.0", features = [] }
 
 [features]
 default = []
+# Windows 便携版通过标准输入句柄区分双击启动和 MCP 客户端启动。
+portable = ["windows/Win32_Storage_FileSystem"]
 
 # 发布版本优化配置
 [profile.release]

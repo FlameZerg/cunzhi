@@ -1,5 +1,5 @@
 name: 构建寸止
-description: 按锁文件构建两个程序，并在 Windows 上生成单个安装程序。
+description: 按锁文件构建 Windows 单文件便携包或 macOS、Linux 命令行程序。
 inputs:
   target:
     description: Rust 目标平台
@@ -56,34 +56,35 @@ runs:
       shell: bash
       run: pnpm install --frozen-lockfile
 
-    # Tauri 会将 MCP 服务端和弹窗程序一起安装到同一目录。
-    - name: 构建 Windows 安装程序
+    # 便携模式将设置和弹窗入口编入 MCP 程序，跳过安装器打包。
+    - name: 构建 Windows 便携版
       if: runner.os == 'Windows'
       shell: pwsh
       env:
         BUILD_TARGET: ${{ inputs.target }}
-      run: pnpm dlx '@tauri-apps/cli@2.5.0' build --target $env:BUILD_TARGET --bundles nsis -- --locked
+      run: pnpm dlx '@tauri-apps/cli@2.5.0' build --target $env:BUILD_TARGET --features portable --no-bundle -- --locked
 
-    - name: 校验双程序并固定安装文件名
+    - name: 打包并校验寸止.zip
       if: runner.os == 'Windows'
       shell: python
       env:
         BUILD_TARGET: ${{ inputs.target }}
       run: |
         import os
-        import shutil
         from pathlib import Path
+        from zipfile import ZIP_DEFLATED, ZipFile
 
-        directory = Path("target") / os.environ["BUILD_TARGET"] / "release"
-        installers = list((directory / "bundle" / "nsis").glob("*-setup.exe"))
-        if len(installers) != 1:
-            raise SystemExit("应当生成一个 NSIS 安装程序")
-        for executable in (directory / "寸止.exe", directory / "等一下.exe", installers[0]):
-            with executable.open("rb") as file:
-                if file.read(2) != b"MZ":
-                    raise SystemExit(f"Windows 可执行文件头无效 {executable}")
-        # 仅复制安装程序，构建目录中的同名文件是 MCP 服务端。
-        shutil.copyfile(installers[0], "寸止.exe")
+        executable = Path("target") / os.environ["BUILD_TARGET"] / "release" / "寸止.exe"
+        with executable.open("rb") as file:
+            if file.read(2) != b"MZ":
+                raise SystemExit(f"Windows 可执行文件头无效 {executable}")
+
+        # 只写入程序本身，解压后可在任意目录直接启动。
+        with ZipFile("寸止.zip", "w", ZIP_DEFLATED) as archive:
+            archive.write(executable, arcname=executable.name)
+        with ZipFile("寸止.zip") as archive:
+            if archive.namelist() != ["寸止.exe"] or archive.testzip() is not None:
+                raise SystemExit("便携包校验失败，根目录应仅包含完整的寸止.exe")
 
     - name: 构建 macOS 和 Linux 双程序
       if: runner.os != 'Windows'

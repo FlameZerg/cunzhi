@@ -113,8 +113,8 @@ jobs:
         shell: bash
         run: |
           cat > release-notes.md <<'NOTES'
-          Windows x64 可下载 `-setup.exe` 安装，或解压便携 ZIP 后将 `寸止.exe` 和 `等一下.exe` 放在同一目录。
-          MCP 客户端的启动命令指向 `寸止.exe`，打开设置请运行 `等一下.exe`。
+          Windows x64 用户解压便携 ZIP 后，双击 `寸止.exe` 即可打开设置。
+          MCP 客户端的启动命令指向同一个 `寸止.exe`，也可以显式传入 `--mcp`。
           NOTES
           # 仅用本仓库的版本标签界定变更范围，排除历史预发布标签。
           previous=$(git tag --merged HEAD --sort=-version:refname --list 'v[0-9]*' | awk -v tag="$TAG_NAME" '$0 != tag' | sed -n '1p')
@@ -160,27 +160,13 @@ jobs:
         with:
           target: ${{ matrix.target }}
 
-      - name: 打包 Windows 安装程序和便携包
+      # 复用已校验的便携包，正式发布沿用更新器识别的平台后缀。
+      - name: 准备 Windows 便携包
         if: runner.os == 'Windows'
-        shell: python
+        shell: pwsh
         run: |
-          import os
-          import shutil
-          from pathlib import Path
-          from zipfile import ZIP_DEFLATED, ZipFile
-
-          directory = Path("target") / os.environ["BUILD_TARGET"] / "release"
-          assets = Path("release-assets")
-          assets.mkdir()
-          suffix = f"{os.environ['TAG_NAME']}-{os.environ['PACKAGE_PLATFORM']}"
-          shutil.copyfile("寸止.exe", assets / f"cunzhi-{suffix}-setup.exe")
-          portable = assets / f"cunzhi-cli-{suffix}.zip"
-          with ZipFile(portable, "w", ZIP_DEFLATED) as archive:
-              for name in ("寸止.exe", "等一下.exe"):
-                  archive.write(directory / name, name)
-          with ZipFile(portable) as archive:
-              if archive.testzip() is not None:
-                  raise SystemExit("便携包存在损坏的文件")
+          New-Item -ItemType Directory -Path release-assets | Out-Null
+          Copy-Item -LiteralPath '寸止.zip' -Destination "release-assets/cunzhi-cli-$env:TAG_NAME-$env:PACKAGE_PLATFORM.zip"
 
       - name: 打包 macOS 和 Linux 双程序
         if: runner.os != 'Windows'
@@ -223,7 +209,6 @@ jobs:
           release = json.loads(Path("release.json").read_text())
           tag = os.environ["TAG_NAME"]
           expected = {
-              f"cunzhi-{tag}-windows-x86_64-setup.exe",
               f"cunzhi-cli-{tag}-windows-x86_64.zip",
               f"cunzhi-cli-{tag}-linux-x86_64.tar.gz",
               f"cunzhi-cli-{tag}-macos-aarch64.tar.gz",
