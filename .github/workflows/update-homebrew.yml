@@ -12,6 +12,8 @@ on:
 
 jobs:
   update-homebrew:
+    # 此工作流仅维护原仓库的 Homebrew tap，派生仓库独立发布。
+    if: github.repository == 'imhuso/cunzhi'
     runs-on: ubuntu-latest
     permissions:
       contents: write

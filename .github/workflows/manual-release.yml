@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version_type:
-        description: 'Version type (patch=bugfix, minor=feature, major=breaking)'
+        description: 版本升级方式
         required: true
         default: patch
         type: choice
@@ -14,128 +14,92 @@ on:
           - major
           - custom
       custom_version:
-        description: 'Custom version (format: x.y.z, only when custom is selected)'
+        description: 自定义版本号（仅 custom 使用，格式为 x.y.z）
         required: false
         type: string
 
+permissions:
+  contents: read
+
 jobs:
-  release:
-    runs-on: ubuntu-latest
+  version:
+    name: 更新项目版本并创建标签
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
-      pull-requests: write
-
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          token: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+      - uses: actions/checkout@v6
 
-      - name: Setup Git
+      - name: 同步项目版本与依赖锁文件
+        id: version
+        env:
+          VERSION_TYPE: ${{ inputs.version_type }}
+          CUSTOM_VERSION: ${{ inputs.custom_version }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          if os.environ["GITHUB_REF"] != "refs/heads/main":
+              raise SystemExit("请从 main 分支创建正式版本")
+
+          manifest = Path("Cargo.toml")
+          package = tomllib.loads(manifest.read_text())["package"]
+          current = package["version"]
+          kind = os.environ["VERSION_TYPE"]
+          if kind == "custom":
+              version = os.environ["CUSTOM_VERSION"]
+              if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version):
+                  raise SystemExit("自定义版本号必须为 x.y.z")
+          else:
+              numbers = [int(n) for n in current.split("-")[0].split(".")]
+              index = ["major", "minor", "patch"].index(kind)
+              numbers[index] += 1
+              numbers[index + 1:] = [0] * (2 - index)
+              version = ".".join(map(str, numbers))
+
+          # 精确匹配项目包，避免误改 Cargo.lock 中同版本的第三方依赖。
+          def replace_once(path, pattern, value):
+              text, count = re.subn(pattern, lambda m: m[1] + value, path.read_text(), flags=re.MULTILINE)
+              if count != 1:
+                  raise SystemExit(f"{path} 中未找到唯一匹配的版本或日期")
+              path.write_text(text)
+
+          old = re.escape(current)
+          replace_once(manifest, rf'^(version = "){old}(?="$)', version)
+          name = re.escape(package["name"])
+          replace_once(Path("Cargo.lock"), rf'^(name = "{name}"\nversion = "){old}(?="$)', version)
+          for filename in ("version.json", "package.json", "tauri.conf.json"):
+              replace_once(Path(filename), rf'^(  "version": "){old}(?=")', version)
+          date = datetime.date.today().isoformat()
+          replace_once(Path("version.json"), r'^(  "build_date": ")[^"]+', date)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"tag=v{version}", file=output)
+          PY
+
+      - name: 原子推送版本提交和标签
+        env:
+          TAG_NAME: ${{ steps.version.outputs.tag }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock package.json tauri.conf.json version.json
+          git commit -m "release: $TAG_NAME"
+          git tag -a "$TAG_NAME" -m "Release $TAG_NAME"
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/$TAG_NAME"
 
-      - name: Get current version
-        id: current_version
-        run: |
-          # 优先从 Cargo.toml 获取版本（主要版本文件）
-          if [ -f "Cargo.toml" ]; then
-            VERSION=$(grep '^version = ' Cargo.toml | head -1 | cut -d'"' -f2)
-          elif [ -f "version.json" ]; then
-            VERSION=$(grep -o '"version"[[:space:]]*:[[:space:]]*"[^"]*"' version.json | cut -d'"' -f4)
-          elif [ -f "package.json" ]; then
-            VERSION=$(grep -o '"version"[[:space:]]*:[[:space:]]*"[^"]*"' package.json | cut -d'"' -f4)
-          else
-            VERSION="0.0.0"
-          fi
-          echo "current=$VERSION" >> $GITHUB_OUTPUT
-          echo "Current version: $VERSION"
-
-      - name: Calculate new version
-        id: new_version
-        run: |
-          CURRENT="${{ steps.current_version.outputs.current }}"
-          TYPE="${{ github.event.inputs.version_type }}"
-          CUSTOM="${{ github.event.inputs.custom_version }}"
-
-          # Parse current version
-          IFS='.' read -r major minor patch <<< "$CURRENT"
-
-          if [ "$TYPE" = "custom" ]; then
-            if [ -z "$CUSTOM" ]; then
-              echo "Error: Custom version is required when type is 'custom'"
-              exit 1
-            fi
-            NEW_VERSION="$CUSTOM"
-          else
-            case $TYPE in
-              "major")
-                major=$((major + 1))
-                minor=0
-                patch=0
-                ;;
-              "minor")
-                minor=$((minor + 1))
-                patch=0
-                ;;
-              "patch")
-                patch=$((patch + 1))
-                ;;
-            esac
-            NEW_VERSION="$major.$minor.$patch"
-          fi
-
-          echo "new=$NEW_VERSION" >> $GITHUB_OUTPUT
-          echo "New version: $NEW_VERSION"
-
-      - name: Update version files
-        run: |
-          NEW_VERSION="${{ steps.new_version.outputs.new }}"
-          CURRENT_DATE=$(date +"%Y-%m-%d")
-
-          echo "Updating version to $NEW_VERSION..."
-
-          # Update Cargo.toml (主要版本文件)
-          if [ -f "Cargo.toml" ]; then
-            sed -i.bak "s/^version = \"[^\"]*\"/version = \"$NEW_VERSION\"/" Cargo.toml && rm Cargo.toml.bak
-            echo "Updated Cargo.toml"
-          fi
-
-          # Update package.json
-          if [ -f "package.json" ]; then
-            sed -i.bak "s/\"version\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"version\": \"$NEW_VERSION\"/" package.json && rm package.json.bak
-            echo "Updated package.json"
-          fi
-
-          # Update tauri.conf.json
-          if [ -f "tauri.conf.json" ]; then
-            sed -i.bak "s/\"version\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"version\": \"$NEW_VERSION\"/" tauri.conf.json && rm tauri.conf.json.bak
-            echo "Updated tauri.conf.json"
-          fi
-
-          # Update version.json (如果存在)
-          if [ -f "version.json" ]; then
-            sed -i.bak "s/\"version\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"version\": \"$NEW_VERSION\"/" version.json && rm version.json.bak
-            sed -i.bak "s/\"build_date\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"build_date\": \"$CURRENT_DATE\"/" version.json && rm version.json.bak
-            echo "Updated version.json"
-          fi
-
-      - name: Commit and create tag
-        run: |
-          NEW_VERSION="${{ steps.new_version.outputs.new }}"
-
-          # Commit version updates
-          git add .
-          git commit -m "release: Release $NEW_VERSION"
-
-          # Create tag
-          git tag -a "v$NEW_VERSION" -m "Release $NEW_VERSION"
-
-          # Push changes and tag
-          git push origin main
-          git push origin "v$NEW_VERSION"
-
-          echo "✅ Released version v$NEW_VERSION"
-          echo "🚀 GitHub Actions will automatically build and publish the release"
+  publish:
+    name: 构建并发布正式版本
+    needs: version
+    permissions:
+      contents: write
+      actions: write
+    # GITHUB_TOKEN 产生的 push 不会递归触发工作流，直接传递新标签。
+    uses: ./.github/workflows/release.yml
+    with:
+      release_tag: ${{ needs.version.outputs.tag }}

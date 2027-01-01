@@ -1,6 +1,8 @@
 # Rust
 target/
 Cargo.lock
+# 发布应用时固定 Rust 和 MCP SDK 版本，根目录的 Cargo.lock 随代码提交。
+!/Cargo.lock
 
 # Node.js
 node_modules/
