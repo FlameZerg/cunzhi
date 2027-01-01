@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>寸止</title>
+    <style>
+      /* 主题接管之前覆盖 html 和 body，避免首帧在原生底色和浅色样式之间切换。 */
+      html:not([data-theme]) {
+        --body-color: #101014;
+        background-color: var(--body-color);
+      }
+      /* 页面脚本加载期间也允许手动重试，Vue 挂载后自动移除。 */
+      #boot-retry {
+        position: fixed;
+        inset: 0;
+        z-index: 1000;
+        display: grid;
+        place-items: center;
+        background: #101014;
+        color-scheme: dark;
+      }
+      #boot-retry button {
+        padding: 8px 16px;
+        border: 1px solid #62626a;
+        border-radius: 6px;
+        background: #27272d;
+        color: #fff;
+        cursor: pointer;
+        /* 正常启动时避免重试按钮一闪而过。 */
+        animation: show-retry 0s 0.8s backwards;
+      }
+      @keyframes show-retry {
+        from { visibility: hidden; }
+        to { visibility: visible; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <!-- 挂载时 Vue 会清空 #app，启动入口保留到应用内容挂载成功。 -->
+    <div id="boot-retry">
+      <button type="button">刷新界面 (F5)</button>
+    </div>
+    <script>
+      // 先于 Vue 和快捷键配置加载，页面尚未挂载时也能刷新。
+      document.querySelector('#boot-retry button').addEventListener('click', () => location.reload())
+      window.addEventListener('keydown', (event) => {
+        // 先让快捷键录制等场景处理按键。
+        if (event.defaultPrevented || event.key !== 'F5' || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey)
+          return
+        event.preventDefault()
+        // 输入法组词期间部分 WebView2 版本只提供 229 键码。
+        if (!event.repeat && !event.isComposing && event.keyCode !== 229)
+          location.reload()
+      })
+    </script>
+    <script type="module" src="/src/frontend/main.ts"></script>
+  </body>
+</html>
