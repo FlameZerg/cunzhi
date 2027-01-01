@@ -24,12 +24,13 @@ jobs:
         with:
           target: x86_64-pc-windows-msvc
 
-      # 单文件原样上传，保留期沿用仓库的 Actions 设置。
+      # 安装程序直接上传，构建产物仅保留一天。
       - name: 上传寸止.exe
         uses: actions/upload-artifact@v7
         with:
           name: 寸止.exe
           path: 寸止.exe
           archive: false
+          retention-days: 1
           if-no-files-found: error
           overwrite: true
